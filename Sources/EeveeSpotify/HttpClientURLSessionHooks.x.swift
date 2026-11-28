@@ -13,7 +13,7 @@ class HttpClientURLSessionHook: ClassHook<NSObject>, SpotifySessionDelegate {
         task: URLSessionDataTask,
         didCompleteWithError error: Error?
     ) {
-        captureAccessToken(from: task.currentRequest)
+        captureAccessToken(from: task.currentRequest, session: session)
 
         guard let url = task.currentRequest?.url else {
             orig.URLSession(session, task: task, didCompleteWithError: error)
@@ -31,6 +31,16 @@ class HttpClientURLSessionHook: ClassHook<NSObject>, SpotifySessionDelegate {
         }
 
         if SpotifyResponsePatcher.consumeCustomizeTask(task.taskIdentifier) {
+            orig.URLSession(session, task: task, didCompleteWithError: nil)
+            return
+        }
+
+        // Offline, a downloaded song's saved lyrics stand in for the failed request.
+        if let saved = savedLyrics(forFailed: url, error: error) {
+            if let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "2.0", headerFields: [:]) {
+                orig.URLSession(session, dataTask: task, didReceiveResponse: ok, completionHandler: { _ in })
+            }
+            orig.URLSession(session, dataTask: task, didReceiveData: saved)
             orig.URLSession(session, task: task, didCompleteWithError: nil)
             return
         }
@@ -54,6 +64,14 @@ class HttpClientURLSessionHook: ClassHook<NSObject>, SpotifySessionDelegate {
                 // We previously forwarded completion only, which can crash callers that
                 // assume at least one didReceiveData before completion.
                 writeDebugLog("[HCUS] Missing buffered body for \(url.absoluteString) (taskId=\(task.taskIdentifier))")
+                if url.isNebulaAttributes {
+                    // A 304 slipped past the validator strip. Handing the core an
+                    // empty attributes body would be worse than leaving it alone,
+                    // so forward completion only and let it use its cache.
+                    writeDebugLog("[HCUS] No attributes body to rewrite; left untouched")
+                    orig.URLSession(session, task: task, didCompleteWithError: error)
+                    return
+                }
                 orig.URLSession(session, dataTask: task, didReceiveData: Data())
                 orig.URLSession(session, task: task, didCompleteWithError: error)
             }
@@ -62,12 +80,16 @@ class HttpClientURLSessionHook: ClassHook<NSObject>, SpotifySessionDelegate {
 
         do {
             if url.isLyrics {
+                if answerLyricsDownloadAsync(url, buffer: buffer, task: task, deliver: { [self] data in
+                    orig.URLSession(session, dataTask: task, didReceiveData: data)
+                    orig.URLSession(session, task: task, didCompleteWithError: nil)
+                }) { return }
                 let originalLyrics = try? Lyrics(serializedBytes: buffer)
 
                 let semaphore = DispatchSemaphore(value: 0)
                 var customLyricsData: Data?
                 DispatchQueue.global(qos: .userInitiated).async {
-                    customLyricsData = try? getLyricsDataForCurrentTrack(url.path, originalLyrics: originalLyrics)
+                    customLyricsData = try? eeveeLyricsData(url.path, originalLyrics: originalLyrics, task: task)
                     semaphore.signal()
                 }
                 _ = semaphore.wait(timeout: .now() + .milliseconds(18000))
@@ -126,7 +148,7 @@ class HttpClientURLSessionHook: ClassHook<NSObject>, SpotifySessionDelegate {
         // Calling getLyricsDataForCurrentTrack synchronously here would block the
         // delegate queue and prevent subsequent delegate callbacks from firing.
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let data = try? getLyricsDataForCurrentTrack(url.path)
+            let data = try? eeveeLyricsData(url.path, task: task)
 
             guard let lyricsData = data,
                   let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "2.0", headerFields: [:]) else {
